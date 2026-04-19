@@ -1,30 +1,172 @@
 # Vesa Matchmaker
 
-Lightweight matchmaking service prototype for Apex Legends custom games.
+Lightweight matchmaking service for Apex Legends custom games (VESA scrims).
+Teams of 3 sign up via the [scrim-bot](https://github.com/theheuman/scrim-bot),
+then this service groups them into balanced lobbies.
 
-Goals
-- Match teams of 3 players into balanced lobbies.
-- Be agnostic to MMR provider (pluggable adapter).
-- Integrate with existing Discord signup flow and `nhost` Postgres.
+## Architecture
 
-High-level components
-- Discord Bot (existing): collects signups, notifies matchmaker via webhook.
-- Matchmaker Service (this project): HTTP API + queue + batcher + MMR adapter.
-- MMR Adapter: pluggable interface (mockable) to fetch/update player/team MMR.
-- Persistence: reuse `nhost` Postgres for persistent records; Redis for ephemeral queueing.
+```
+Discord Bot (scrim-bot)
+  │  writes signups to nhost Postgres
+  │  POST /webhook/signup ───────────────┐
+  │                                      ▼
+  │                              ┌──────────────┐
+  │                              │  Matchmaker   │
+  │                              │  (this repo)  │
+  │                              │               │
+  │  ◄── POST /notify/match ─── │  Queue → Batch│──► MMR Adapter (pluggable)
+  │                              │  → Lobby      │
+  │                              └──────────────┘
+  │                                      │
+  └──────────────────────────────────────┘
+```
 
-Quickstart (prototype)
-1. Choose stack: TypeScript (Node) or Python (FastAPI). We'll scaffold on request.
-2. Run the service (once scaffolded) and configure `MATCHMAKER_WEBHOOK_SECRET`, Redis and Postgres connection strings.
-3. Point the Discord bot webhook to `/webhook/signup`.
+## Project layout
 
-Files
-- `endpoints.md` — detailed API and payload specs.
+```
+cmd/server/main.go                — entrypoint
+internal/
+  api/
+    server.go                     — HTTP handlers + HMAC middleware (chi router)
+    server_test.go                — handler unit tests (httptest)
+  config/config.go                — env-based configuration
+  matchmaker/
+    matchmaker.go                 — Queue + Batcher (lobby balancer)
+    matchmaker_test.go            — batcher / queue unit tests
+  mmr/
+    adapter.go                    — MMR adapter interface
+    mock.go                       — mock adapter (avg elo / random)
+  models/models.go                — shared types (Player, Team, Lobby, etc.)
+  nhost/
+    datasource.go                 — DataSource interface
+    client.go                     — real GraphQL client for nhost Postgres
+    stub.go                       — dev-mode stub with fake generated data
+endpoints.md                      — full API & payload spec
+Dockerfile                        — multi-stage Docker build
+```
 
-Next steps
-- Implement API scaffold and queueing worker (prototype).
-- Build the balancing batcher and simulation harness.
-- Wire a mock MMR adapter and integration tests with the bot.
+## Data model alignment with scrim-bot
 
-Questions
-- Preferred implementation language: TypeScript (Node) or Python (FastAPI)?
+The models mirror the nhost schema used by scrim-bot:
+
+| Matchmaker type | nhost table / field |
+|---|---|
+| `Player.ID` | `players.id` (uuid) |
+| `Player.DiscordID` | `players.discord_id` |
+| `Player.Elo` | `players.elo` |
+| `Team.TeamName` | `scrim_signups.team_name` |
+| `Team.ScrimID` | `scrim_signups.scrim_id` |
+| `Team.Players[0..2]` | `player_one_id`, `player_two_id`, `player_three_id` |
+| `Team.CombinedElo` | `scrim_signups.combined_elo` |
+
+## Quickstart
+
+### Prerequisites
+
+- Go 1.22+
+- (Optional) Docker for containerised deployment
+- nhost running locally or remotely
+
+### Run locally (dev mode)
+
+Dev mode starts the server without touching nhost or the Discord bot.
+All signups return fake generated teams and HMAC verification is bypassed.
+
+```bash
+go mod tidy
+
+# Windows PowerShell
+$env:DEV_MODE="true"; $env:LOBBY_SIZE="3"; go run ./cmd/server
+
+# Linux / macOS
+DEV_MODE=true LOBBY_SIZE=3 go run ./cmd/server
+```
+
+### Run locally (production)
+
+```bash
+go mod tidy
+
+export LOBBY_SIZE=20
+export NHOST_GRAPHQL_URL=http://localhost:1337/v1/graphql
+export NHOST_ADMIN_SECRET=nhost-admin-secret
+export WEBHOOK_SECRET=<your-hmac-secret>
+
+go run ./cmd/server
+```
+
+### Run tests
+
+```bash
+go test ./...
+```
+
+All tests run in dev mode using the stub `DataSource` — no external calls are made.
+
+### Docker
+
+```bash
+docker build -t vesa-matchmaker .
+docker run -p 8080:8080 \
+  -e LOBBY_SIZE=20 \
+  -e NHOST_GRAPHQL_URL=http://host.docker.internal:1337/v1/graphql \
+  -e NHOST_ADMIN_SECRET=nhost-admin-secret \
+  vesa-matchmaker
+```
+
+## API endpoints
+
+| Method | Path | Auth | Purpose |
+|---|---|---|---|
+| GET | `/health` | none | Health check |
+| POST | `/webhook/signup` | HMAC | Bot sends team signup |
+| POST | `/webhook/cancel` | HMAC | Bot cancels a team |
+| POST | `/webhook/match_result` | HMAC | Post match results for MMR |
+| GET | `/status/queue` | none | Queue depth |
+| GET | `/lobbies` | none | List formed lobbies |
+| POST | `/admin/enqueue_scrim/{scrimID}` | none | Pull signups from nhost & enqueue |
+| POST | `/admin/batch` | none | Force one batch cycle |
+
+See [endpoints.md](endpoints.md) for full payload examples.
+
+## How matching works
+
+1. Teams are enqueued (via webhook or admin pull from nhost).
+2. The MMR adapter assigns each team an MMR (mock returns avg elo or random).
+3. The batcher runs every 15s (configurable) or on-demand via `/admin/batch`.
+4. Teams are sorted by MMR, then grouped into consecutive lobbies of `LOBBY_SIZE`.
+5. Leftover teams stay in the queue for the next cycle.
+
+## MMR adapter
+
+The `mmr.Adapter` interface (`internal/mmr/adapter.go`) has three methods:
+
+```go
+GetPlayerMMR(ctx, playerID) (float64, error)
+GetTeamMMR(ctx, players)    (float64, error)
+UpdateResults(ctx, result)  error
+```
+
+Currently `mmr.Mock` is wired in. Implement a new struct satisfying the interface
+to plug in any MMR service.
+
+## Environment variables
+
+| Variable | Default | Description |
+|---|---|---|
+| `ADDR` | `:8080` | HTTP listen address |
+| `LOBBY_SIZE` | `20` | Teams per lobby (use `3` for quick dev testing) |
+| `WEBHOOK_SECRET` | `dev-secret` | HMAC key for webhook auth (skipped when value is `dev-secret`) |
+| `NHOST_GRAPHQL_URL` | `http://localhost:1337/v1/graphql` | Hasura GraphQL endpoint |
+| `NHOST_ADMIN_SECRET` | `nhost-admin-secret` | Hasura admin secret |
+| `DEV_MODE` | `false` | Set `true` to disable all external calls and use stub data |
+
+## Next steps
+
+- [ ] Wire bot to call `/webhook/signup` on team signups
+- [ ] Implement real MMR adapter
+- [ ] Add lobby-ready notification callback to bot
+- [ ] Persistence layer for lobby audit trail
+- [ ] Metrics (Prometheus) and structured logging
+
